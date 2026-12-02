@@ -4,6 +4,21 @@
 更早版本（alpha.1–alpha.3）的修复记录保存在各自源文件顶部的 BUG 注释里
 （`src/tray.rs`、`src/main.rs`）。
 
+## v2.0.0-alpha.5 — 2026-12-01
+
+彻底修复托盘常驻一段时间后**主线程吃满 1 个 CPU 逻辑核心**（8 核 16 线程 5800X 上持续占 6.x%）的故障。
+
+### 根因
+
+`eframe 0.31` 的 `check_redraw_requests()` 在任意重绘到期时会先把 winit 事件循环切到 `ControlFlow::Poll`（无休眠忙轮询），再请求 `WM_PAINT`，期待下一帧画完后切回 `ControlFlow::Wait`。但窗口用 `ViewportCommand::Visible(false)`（Win32 `SW_HIDE`）隐藏后永远不会再收到 `WM_PAINT`，导致事件循环**永久卡死在 `ControlFlow::Poll` 死循环中空转**（由旧代码里隐藏态的 `request_repaint_after(250ms)`、点击动画或失焦事件触发）。
+
+### 改动
+
+- `src/main.rs`：删除隐藏态的 `request_repaint_after(250ms)` 遗留代码；启用 `eframe` 的 `run_and_return: true`，收进托盘时真正关闭 eframe/OpenGL 窗口并释放显存/GL 上下文，待机时在主线程阻塞于 Win32 `GetMessageW`（**0.00% CPU**），点击托盘或「显示窗口」时再按需拉起窗口。
+- `src/tray.rs`：移除 40ms 后台轮询线程，改用 `tray-icon` 原生事件回调（`TrayIconEvent::set_event_handler` / `MenuEvent::set_event_handler`）；托盘图标由主线程 `thread_local!` 跨窗口生命周期持有，并增加短暂重试以容忍开机自启时 `explorer.exe` 尚未就绪。
+- `src/win.rs`：安装主窗口 `WndProc` 子类钩子，拦截标题栏最小化（`SC_MINIMIZE`）及托盘隐藏/退出消息，干净销毁窗口退出 eframe 循环，避免最小化后因无 `WM_PAINT` 卡住关窗。
+- `scripts/verify_tray.ps1`：新增「托盘待机 3 秒 CPU 占用归零（单核 < 1%）」回归断言，防止同类问题复发。
+
 ## v2.0.0-alpha.4 — 2026-11-24
 
 修掉用户报出的最后一个 bug：**最小化到托盘后，「显示窗口」点不动、「退出」也退不掉**，

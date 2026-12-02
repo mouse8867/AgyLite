@@ -1,34 +1,32 @@
 //! System-tray icon (Windows only).
 //!
-//! Created once at startup and kept alive for the life of the app, so the
-//! window always has somewhere to go: minimising (title-bar — button or
-//! "收起窗口" after launch) hides the window and leaves only this icon;
-//! left-click / double-click restores the window, right-click shows a menu
-//! with 显示窗口 / 退出 AgyLite. Previously (alpha.1) there was no tray icon
-//! at all — minimise only went to the taskbar, which is the bug Xi reported
-//! on 2026-11-24.
+//! Created once at startup in `main()` and kept alive for the life of the
+//! process.
 //!
-//! BUG (alpha.3, user report 2026-11-24): with the window in the tray,
-//! "显示窗口" did nothing and "退出" did not quit — the process could only
-//! be ended from the task manager. Two separate faults, both fixed in
-//! alpha.4 (see \"scripts/verify_tray.ps1\" for the regression test):
+//! BUG (alpha.4, user report 2026-12-01): hiding the eframe window into the
+//! tray with `ViewportCommand::Visible(false)` caused the main thread to spin
+//! at 100% of one CPU core (~6.25% on a 16-thread 5800X). Root cause:
 //!
-//! 1. *The events never reached the window.* eframe applies
-//!    `egui::ViewportCommand`s inside its frame loop, and a frame only
-//!    happens when Windows paints the window. A window hidden with
-//!    `set_visible(false)` never receives `WM_PAINT`, so it produces no
-//!    frames — every command queued for it (show, focus, close) sat in
-//!    the queue forever. The tray events were arriving all along; there
-//!    was simply no path from the event to the window. The listener now
-//!    drives the window through Win32 directly (see `win`), the way a
-//!    native tray app does.
-//! 2. *Two consumers raced for the same events.* Both this listener
-//!    thread and `AgyApp::update` drained the global tray receivers, so
-//!    whoever polled first swallowed the event. This thread is now the
-//!    only reader.
+//! 1. `eframe 0.31` switches winit's event loop to `ControlFlow::Poll` inside
+//!    `check_redraw_requests()` whenever a repaint is due, expecting Windows
+//!    to send `WM_PAINT` so `run_ui_and_paint()` can switch it back to
+//!    `ControlFlow::Wait`.
+//! 2. A window hidden with `ShowWindow(SW_HIDE)` never receives `WM_PAINT`,
+//!    so any repaint (our old 250 ms timer, button animation, or `WM_KILLFOCUS`
+//!    on hide) traps the event loop in `ControlFlow::Poll` permanently.
+//!
+//! Fix (alpha.5): instead of hiding a live eframe/OpenGL window, minimising to
+//! tray closes the eframe window (`run_and_return: true`), releasing the GL
+//! context and stopping the winit event loop completely. While in the tray,
+//! the main thread blocks in Win32 `GetMessageW` (0.00% CPU, zero polling
+//! threads) and wakes immediately via `tray-icon`'s event handlers when the
+//! user clicks the tray icon or chooses 显示窗口 / 退出 AgyLite.
 
 #[cfg(windows)]
 use crate::win;
+
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 #[cfg(windows)]
 use tray_icon::{
@@ -36,8 +34,55 @@ use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+};
+
 pub const MENU_SHOW_ID: &str = "show";
 pub const MENU_QUIT_ID: &str = "quit";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrayAction {
+    Show,
+    Quit,
+}
+
+const ACTION_NONE: u8 = 0;
+const ACTION_SHOW: u8 = 1;
+const ACTION_QUIT: u8 = 2;
+
+/// True while the eframe GUI window is currently open.
+static WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+/// True when the current window close was triggered by "hide to tray" rather
+/// than an actual exit (title-bar X, AfterLaunch::Close, or tray Quit).
+static HIDE_ON_CLOSE: AtomicBool = AtomicBool::new(false);
+/// Pending action delivered by the synchronous tray/menu event handlers.
+static PENDING_ACTION: AtomicU8 = AtomicU8::new(ACTION_NONE);
+
+pub fn set_window_open(open: bool) {
+    WINDOW_OPEN.store(open, Ordering::SeqCst);
+}
+
+pub fn set_hide_on_close(hide: bool) {
+    HIDE_ON_CLOSE.store(hide, Ordering::SeqCst);
+}
+
+pub fn take_hide_on_close() -> bool {
+    HIDE_ON_CLOSE.swap(false, Ordering::SeqCst)
+}
+
+pub fn pending_quit() -> bool {
+    PENDING_ACTION.load(Ordering::SeqCst) == ACTION_QUIT
+}
+
+fn take_pending_action() -> Option<TrayAction> {
+    match PENDING_ACTION.swap(ACTION_NONE, Ordering::SeqCst) {
+        ACTION_SHOW => Some(TrayAction::Show),
+        ACTION_QUIT => Some(TrayAction::Quit),
+        _ => None,
+    }
+}
 
 /// The app icon from assets/icon.png (self-drawn: gradient slate rounded
 /// square, white orbit ring, copper planet) — the same artwork embedded
@@ -77,6 +122,55 @@ fn make_icon_drawn() -> Result<Icon, tray_icon::BadIcon> {
     Icon::from_rgba(rgba, size, size)
 }
 
+use std::cell::RefCell;
+
+thread_local! {
+    /// Process-wide tray icon, kept alive on the main thread across eframe
+    /// window open/close cycles. Created lazily on the first `AgyApp::new()`
+    /// (after winit has initialised COM/OLE on this thread) and dropped right
+    /// before `main()` exits.
+    static TRAY_SLOT: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+}
+
+/// Ensure the process-wide tray icon exists on the main thread.
+/// Safe to call on every `AgyApp::new()` — creates the icon and registers
+/// event handlers only once.
+#[cfg(windows)]
+pub fn ensure_tray() -> Result<(), String> {
+    let already = TRAY_SLOT.with(|slot| slot.borrow().is_some());
+    if already {
+        return Ok(());
+    }
+    // Retry briefly in case explorer.exe is still starting up at login.
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match build_tray() {
+            Ok(icon) => {
+                install_handlers();
+                TRAY_SLOT.with(|slot| *slot.borrow_mut() = Some(icon));
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(windows)]
+pub fn has_tray() -> bool {
+    TRAY_SLOT.with(|slot| slot.borrow().is_some())
+}
+
+#[cfg(windows)]
+pub fn drop_tray() {
+    TRAY_SLOT.with(|slot| *slot.borrow_mut() = None);
+}
+
 #[cfg(windows)]
 pub fn build_tray() -> Result<TrayIcon, String> {
     let menu = Menu::new();
@@ -105,131 +199,83 @@ pub fn build_tray() -> Result<TrayIcon, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Dedicated tray-event listener thread.
+/// Register event-driven handlers for tray icon clicks and menu selections.
 ///
-/// BUG (alpha.2, user report 2026-11-24): tray clicks did nothing while
-/// the window was hidden. The events were only polled from
-/// `eframe::App::update`, but a hidden viewport stops producing frames,
-/// so the poll (and its 250 ms repaint chain) never ran again — restore
-/// and quit were both dead. This thread polls the receivers independently
-/// of the frame loop, so restore/quit work no matter how deeply the UI
-/// sleeps.
-///
-/// This thread is also the *only* reader of the tray receivers (alpha.3):
-/// `AgyApp::update` used to poll them as well, and the two consumers
-/// raced for the same events.
-pub static WINDOW_HIDDEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Timestamp (ms since epoch) of the last "显示窗口" restore; 0 = never.
-///
-/// The app turns an OS "window was minimised" signal into "hide into the
-/// tray". Right after a restore that signal can still be stale, and
-/// honouring it would hide the window again on the very next frame — so
-/// it is ignored for a short grace period.
-static RESTORED_AT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// How long after a restore a stale "minimised" signal is ignored (ms).
-const RESTORE_GRACE_MS: u64 = 800;
-
-/// True while the stale-minimised grace period after a restore is running.
-pub fn restore_grace_active() -> bool {
-    let last = RESTORED_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if last == 0 {
-        return false;
-    }
-    now_millis().saturating_sub(last) < RESTORE_GRACE_MS
-}
-
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-pub fn spawn_listener(ctx: eframe::egui::Context) {
-    std::thread::spawn(move || loop {
-        let (restore, quit) = poll_tray();
-        if quit {
-            quit_app();
-            break;
-        }
-        if restore {
-            restore_window(&ctx);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    });
-}
-
-/// Bring the window back from the tray.
-///
-/// The window itself is shown through Win32 (see `win`): eframe can only
-/// apply viewport commands while it paints frames, and a hidden window is
-/// never painted — so `Visible(true)` would sit in the queue forever.
-fn restore_window(ctx: &eframe::egui::Context) {
-    WINDOW_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
-    RESTORED_AT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
-
-    if let Some(hwnd) = win::main_window() {
-        win::show_and_focus(hwnd);
-    }
-
-    // Tell egui/eframe as well, so its own viewport state matches the
-    // window on the next frame — frames resume now that it is visible.
-    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
-    ctx.request_repaint();
-}
-
-/// Exit the app from the tray menu.
-///
-/// The window is asked to close the way the title-bar X button does
-/// (WM_CLOSE), so winit sees a normal close request and eframe shuts
-/// down cleanly. If the event loop does not wind down within a couple of
-/// seconds we exit hard — a process that can only be killed from the
-/// task manager is worse than a slightly rude exit.
-fn quit_app() {
-    let Some(hwnd) = win::main_window() else {
-        std::process::exit(0);
-    };
-    win::request_close(hwnd);
-    for _ in 0..20 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if !win::is_alive(hwnd) {
-            return;
-        }
-    }
-    std::process::exit(0);
-}
-
-/// Drain pending tray-icon and menu events. Returns true when the window
-/// should be restored, false otherwise; sets `quit` when 退出 was chosen.
+/// Both handlers run synchronously inside the tray helper window's Win32
+/// WndProc on the main thread (pumped by winit while the window is open, or
+/// by `wait_for_tray_action` while idling in the tray). No background polling
+/// thread is needed.
 #[cfg(windows)]
-pub fn poll_tray() -> (bool, bool) {
-    let mut restore = false;
-    let mut quit = false;
-    while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-        match event {
-            TrayIconEvent::Click {
-                button: tray_icon::MouseButton::Left,
-                button_state: tray_icon::MouseButtonState::Up,
-                ..
-            }
-            | TrayIconEvent::DoubleClick {
-                button: tray_icon::MouseButton::Left,
-                ..
-            } => restore = true,
-            _ => {}
+pub fn install_handlers() {
+    TrayIconEvent::set_event_handler(Some(|event| match event {
+        TrayIconEvent::Click {
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Up,
+            ..
         }
-    }
-    while let Ok(event) = MenuEvent::receiver().try_recv() {
+        | TrayIconEvent::DoubleClick {
+            button: tray_icon::MouseButton::Left,
+            ..
+        } => on_show_requested(),
+        _ => {}
+    }));
+
+    MenuEvent::set_event_handler(Some(|event: MenuEvent| {
         if event.id.as_ref() == MENU_SHOW_ID {
-            restore = true;
+            on_show_requested();
         } else if event.id.as_ref() == MENU_QUIT_ID {
-            quit = true;
+            on_quit_requested();
+        }
+    }));
+}
+
+fn on_show_requested() {
+    if WINDOW_OPEN.load(Ordering::SeqCst) {
+        if let Some(hwnd) = win::titled_main_window() {
+            win::show_and_focus(hwnd);
+        }
+    } else {
+        // Don't overwrite a pending Quit with Show.
+        let _ = PENDING_ACTION.compare_exchange(
+            ACTION_NONE,
+            ACTION_SHOW,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+}
+
+fn on_quit_requested() {
+    HIDE_ON_CLOSE.store(false, Ordering::SeqCst);
+    PENDING_ACTION.store(ACTION_QUIT, Ordering::SeqCst);
+    if WINDOW_OPEN.load(Ordering::SeqCst) {
+        if let Some(hwnd) = win::titled_main_window() {
+            win::post_quit(hwnd);
+        } else {
+            std::process::exit(0);
         }
     }
-    (restore, quit)
+}
+
+/// Block in the native Win32 message loop with 0% CPU until the user asks to
+/// show the window again or quit the app from the system tray.
+#[cfg(windows)]
+pub fn wait_for_tray_action() -> TrayAction {
+    if let Some(action) = take_pending_action() {
+        return action;
+    }
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+        if ret <= 0 {
+            return TrayAction::Quit;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if let Some(action) = take_pending_action() {
+            return action;
+        }
+    }
 }

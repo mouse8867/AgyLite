@@ -37,12 +37,13 @@ struct AgyApp {
     alipay_tex: Option<egui::TextureHandle>,
     wechat_tex: Option<egui::TextureHandle>,
     qr_error: Option<String>,
-    /// Tray icon, created at startup on Windows and kept alive for the
-    /// life of the app. `None` on other platforms, or if creation failed.
+    /// True when the process-wide system tray icon was created successfully.
     #[cfg(windows)]
-    tray: Option<tray_icon::TrayIcon>,
-    /// True while the window is hidden in the tray.
-    hidden_to_tray: bool,
+    has_tray: bool,
+    /// True once our Win32 WndProc minimize/tray hook is installed on the
+    /// current eframe window.
+    #[cfg(windows)]
+    hook_installed: bool,
 }
 
 /// Decode a JPEG at startup and upload it as a texture.
@@ -69,6 +70,23 @@ fn load_qr_texture(
 
 impl AgyApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(windows)]
+        let (has_tray, tray_err) = match tray::ensure_tray() {
+            Ok(()) => (true, None),
+            Err(e) => (
+                false,
+                Some(format!("托盘图标创建失败，已回退到任务栏最小化：{e}")),
+            ),
+        };
+        #[cfg(not(windows))]
+        let tray_err: Option<String> = None;
+
+        #[cfg(windows)]
+        let hook_installed = if has_tray {
+            win::install_window_hook()
+        } else {
+            false
+        };
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
@@ -102,18 +120,12 @@ impl AgyApp {
                 None
             }
         };
-        #[cfg(windows)]
-        let tray = match tray::build_tray() {
-            Ok(t) => Some(t),
-            Err(e) => {
-                let msg = format!("托盘图标创建失败，已回退到任务栏最小化：{e}");
-                qr_error = Some(match qr_error {
-                    Some(prev) => format!("{prev}；{msg}"),
-                    None => msg,
-                });
-                None
-            }
-        };
+        if let Some(msg) = tray_err {
+            qr_error = Some(match qr_error {
+                Some(prev) => format!("{prev}；{msg}"),
+                None => msg,
+            });
+        }
         let mut app = Self {
             cfg,
             tab: Tab::Status,
@@ -128,19 +140,10 @@ impl AgyApp {
             wechat_tex,
             qr_error,
             #[cfg(windows)]
-            tray,
-            hidden_to_tray: false,
+            has_tray,
+            #[cfg(windows)]
+            hook_installed,
         };
-        // Tray events are handled by a dedicated listener thread: a hidden
-        // window produces no frames, so polling from update() alone left
-        // tray restore/quit dead in alpha.2. Since alpha.3 that thread is
-        // the only reader of the tray events, and it drives the window
-        // through Win32 directly (see "win") — an eframe viewport
-        // command cannot un-hide a window that is never painted again.
-        #[cfg(windows)]
-        if app.tray.is_some() {
-            tray::spawn_listener(cc.egui_ctx.clone());
-        }
         app.start_check(&cc.egui_ctx);
         app
     }
@@ -179,18 +182,21 @@ impl AgyApp {
         }
     }
 
-    /// Hide the window into the tray (Windows). Returns false when there
-    /// is no tray icon to hide into — the caller then falls back to the
-    /// old minimise-to-taskbar behaviour instead of losing the window.
+    /// Hide the window into the tray (Windows) by destroying the eframe window
+    /// cleanly on the main thread (via our Win32 hook) while keeping the
+    /// process alive in `main()`'s zero-CPU Win32 tray loop. Returns false
+    /// when there is no tray icon to hide into — the caller then falls back
+    /// to taskbar minimise.
     #[cfg(windows)]
     fn hide_to_tray(&mut self, ctx: &egui::Context) -> bool {
-        if self.tray.is_none() {
+        if !self.has_tray {
             return false;
         }
-        self.hidden_to_tray = true;
-        tray::WINDOW_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        tray::set_hide_on_close(true);
+        if !win::post_hide_to_tray() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
         true
     }
 
@@ -236,28 +242,12 @@ impl eframe::App for AgyApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
         #[cfg(windows)]
-        {
-            // The title-bar — button minimises to the taskbar in winit and
-            // there is no minimise hook, so convert it here: once the OS
-            // reports the window minimised, hide it into the tray instead.
-            // The tray listener thread restores the window without going
-            // through this struct; re-sync the flag from the shared atomic.
-            self.hidden_to_tray =
-                tray::WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Relaxed);
-            let os_minimised = ctx.input(|i| i.viewport().minimized) == Some(true);
-            // A restore can leave a stale "minimised" flag behind; honouring
-            // it would hide the window again on the very next frame.
-            let stale_minimised = tray::restore_grace_active();
-            if os_minimised && !stale_minimised && !self.hidden_to_tray && !self.hide_to_tray(ctx) {
-                // No tray icon (creation failed): leave the taskbar
-                // minimise as it is rather than hiding the window.
+        if self.has_tray {
+            if !self.hook_installed {
+                self.hook_installed = win::install_window_hook();
             }
-            if self.hidden_to_tray {
-                // A hidden viewport gets no repaint requests on its own;
-                // keep the frame loop ticking so the app stays responsive.
-                // (The tray events are polled by the listener thread, not
-                // here — a hidden window produces no frames at all.)
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            if ctx.input(|i| i.viewport().minimized) == Some(true) {
+                self.hide_to_tray(ctx);
             }
         }
         theme::paint_background(ctx);
@@ -726,7 +716,7 @@ fn window_icon() -> Option<std::sync::Arc<egui::viewport::IconData>> {
     }))
 }
 
-fn main() -> eframe::Result {
+fn run_window() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AgyLite · Antigravity 免 TUN 启动器")
         .with_inner_size([620.0, 600.0])
@@ -736,6 +726,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport,
+        run_and_return: cfg!(windows),
         ..Default::default()
     };
     eframe::run_native(
@@ -743,4 +734,34 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(AgyApp::new(cc)))),
     )
+}
+
+#[cfg(windows)]
+fn main() -> eframe::Result {
+    loop {
+        tray::set_window_open(true);
+        tray::set_hide_on_close(false);
+        let res = run_window();
+        tray::set_window_open(false);
+        res?;
+
+        if !tray::has_tray() || !tray::take_hide_on_close() || tray::pending_quit() {
+            break;
+        }
+
+        // Window is closed; block in native Win32 GetMessageW (0% CPU) until
+        // the user clicks the tray icon or picks 显示窗口 / 退出 AgyLite.
+        match tray::wait_for_tray_action() {
+            tray::TrayAction::Show => continue,
+            tray::TrayAction::Quit => break,
+        }
+    }
+
+    tray::drop_tray();
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn main() -> eframe::Result {
+    run_window()
 }

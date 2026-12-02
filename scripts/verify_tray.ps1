@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     AgyLite 托盘链路自测：最小化进托盘 → 显示窗口 → 退出。
 
@@ -96,16 +96,34 @@ try {
     # 1) 标题栏最小化 → 收进托盘
     [void][Win]::PostMessageW($wins.Main, $WM_SYSCOMMAND, [IntPtr]$SC_MINIMIZE, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 1200
-    $hidden = -not [Win]::IsWindowVisible($wins.Main)
+    $afterHide = Get-AppWindows $proc.Id
+    $hidden = ($afterHide.Main -eq [IntPtr]::Zero) -or (-not [Win]::IsWindowVisible($afterHide.Main))
     Step '最小化后收进托盘（窗口不可见）' $hidden ''
+
+    # 1.5) 托盘待机 3 秒，确认 CPU 占用接近 0%（回归 alpha.4 的 ControlFlow::Poll 满核空转 bug）
+    $proc.Refresh()
+    $cpuBefore = $proc.TotalProcessorTime
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Start-Sleep -Seconds 3
+    $sw.Stop()
+    $proc.Refresh()
+    $cpuDeltaMs = ($proc.TotalProcessorTime - $cpuBefore).TotalMilliseconds
+    $cpuPct = [math]::Round(($cpuDeltaMs / $sw.Elapsed.TotalMilliseconds) * 100.0, 2)
+    Step '托盘待机 3 秒 CPU 占用归零（单核 < 1%）' ($cpuPct -lt 1.0) ("CPU=${cpuDeltaMs}ms / $([math]::Round($sw.Elapsed.TotalMilliseconds))ms (${cpuPct}% 单核)")
 
     # 2) 找出「显示窗口」并触发它
     $showId = 0
     for ($id = 1000; $id -lt 1012; $id++) {
-        if (-not [Win]::IsWindowVisible($wins.Main)) {
+        $cur = Get-AppWindows $proc.Id
+        if ($cur.Main -eq [IntPtr]::Zero -or -not [Win]::IsWindowVisible($cur.Main)) {
             [void][Win]::PostMessageW($wins.Tray, $WM_COMMAND, [IntPtr]$id, [IntPtr]::Zero)
-            Start-Sleep -Milliseconds 500
-            if ([Win]::IsWindowVisible($wins.Main)) { $showId = $id; break }
+            Start-Sleep -Milliseconds 700
+            $cur = Get-AppWindows $proc.Id
+            if ($cur.Main -ne [IntPtr]::Zero -and [Win]::IsWindowVisible($cur.Main)) {
+                $showId = $id
+                $wins.Main = $cur.Main
+                break
+            }
         }
     }
     Step '托盘「显示窗口」能重新拉起窗口' ($showId -ne 0) "菜单项 id=$showId"

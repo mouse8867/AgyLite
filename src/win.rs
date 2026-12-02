@@ -17,15 +17,114 @@
 //! `WindowEvent::CloseRequested`, which eframe turns into a clean exit
 //! (`on_exit` + state save) instead of a hard kill.
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SetForegroundWindow, ShowWindow,
-    SW_RESTORE, SW_SHOW, WM_CLOSE,
+    BringWindowToTop, CallWindowProcW, DestroyWindow, EnumWindows, GetClassNameW,
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    PostMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWLP_WNDPROC, SC_MINIMIZE,
+    SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_SYSCOMMAND, WNDPROC,
 };
+
+/// Custom window messages handled by our WndProc hook on the main thread
+/// (safely outside eframe's `run_ui_and_paint` frame).
+const WM_AGY_HIDE_TO_TRAY: u32 = WM_APP + 1;
+const WM_AGY_QUIT: u32 = WM_APP + 2;
+
+/// Original winit WndProc pointer for the currently hooked main window.
+static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+/// HWND of the currently hooked main window (0 when none).
+static HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Subclass the main eframe window so that:
+/// 1. Clicking the title-bar minimize button (`SC_MINIMIZE`) destroys the
+///    eframe window immediately (instead of minimizing to taskbar and leaving
+///    eframe waiting for a `WM_PAINT` that never comes), dropping `main()`
+///    into the zero-CPU Win32 tray loop.
+/// 2. `post_hide_to_tray` / `post_quit` destroy the window cleanly on the
+///    main thread outside `run_ui_and_paint`, triggering `WindowEvent::Destroyed`
+///    -> `EventResult::Exit` -> `eframe::run_native` returns cleanly.
+pub fn install_window_hook() -> bool {
+    let Some(hwnd) = titled_main_window() else {
+        return false;
+    };
+    let hwnd_val = hwnd as isize;
+    if HOOKED_HWND.load(Ordering::SeqCst) == hwnd_val {
+        return true;
+    }
+    unsafe {
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_wndproc as *const () as isize);
+        if prev != 0 {
+            PREV_WNDPROC.store(prev, Ordering::SeqCst);
+            HOOKED_HWND.store(hwnd_val, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+unsafe extern "system" fn subclass_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_MINIMIZE as usize => {
+            crate::tray::set_hide_on_close(true);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        WM_AGY_HIDE_TO_TRAY => {
+            crate::tray::set_hide_on_close(true);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        WM_AGY_QUIT => {
+            crate::tray::set_hide_on_close(false);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        WM_NCDESTROY => {
+            HOOKED_HWND.store(0, Ordering::SeqCst);
+        }
+        _ => {}
+    }
+
+    let prev = PREV_WNDPROC.load(Ordering::SeqCst);
+    if prev != 0 {
+        let proc_fn: WNDPROC = std::mem::transmute(prev);
+        CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
+    } else {
+        0
+    }
+}
+
+/// Ask the hooked main window to hide into the tray by destroying the eframe
+/// window cleanly outside `run_ui_and_paint`.
+pub fn post_hide_to_tray() -> bool {
+    let Some(hwnd) = titled_main_window() else {
+        return false;
+    };
+    unsafe { PostMessageW(hwnd, WM_AGY_HIDE_TO_TRAY, 0, 0) != 0 }
+}
+
+/// Ask the hooked main window to exit the application cleanly, even if it is
+/// not currently painting frames.
+pub fn post_quit(hwnd: HWND) {
+    unsafe {
+        if HOOKED_HWND.load(Ordering::SeqCst) == hwnd as isize {
+            PostMessageW(hwnd, WM_AGY_QUIT, 0, 0);
+        } else {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+}
 
 /// Title prefix of the main window (see `main.rs`).
 const TITLE_PREFIX: &str = "AgyLite";
@@ -41,6 +140,24 @@ const TRAY_CLASS: &str = "tray_icon_app";
 /// explicitly. The title tells the main window apart from transient
 /// windows (a file dialog, for instance); if no title matches, the first
 /// remaining window of this process is used.
+/// Find the app's own main window strictly by title prefix ("AgyLite").
+/// Never falls back to transient/helper windows (OpenGL pbuffers, IME, tooltips).
+pub fn titled_main_window() -> Option<HWND> {
+    let mut search = Search {
+        pid: unsafe { GetCurrentProcessId() },
+        titled: None,
+        fallback: None,
+    };
+    unsafe {
+        EnumWindows(
+            Some(enum_windows_proc),
+            &mut search as *mut Search as LPARAM,
+        );
+    }
+    search.titled
+}
+
+#[allow(dead_code)]
 pub fn main_window() -> Option<HWND> {
     let mut search = Search {
         pid: unsafe { GetCurrentProcessId() },
@@ -133,6 +250,7 @@ pub fn show_and_focus(hwnd: HWND) {
 ///
 /// WM_CLOSE makes winit deliver `WindowEvent::CloseRequested`, which
 /// eframe turns into a clean shutdown (on_exit, state save, exit).
+#[allow(dead_code)]
 pub fn request_close(hwnd: HWND) {
     unsafe {
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -140,6 +258,7 @@ pub fn request_close(hwnd: HWND) {
 }
 
 /// Is the window still alive? False once it has been destroyed.
+#[allow(dead_code)]
 pub fn is_alive(hwnd: HWND) -> bool {
     unsafe { IsWindow(hwnd) != 0 }
 }
