@@ -708,65 +708,81 @@ impl AgyApp {
         }
 
         // AgyLite self-update banner (only shown when a newer GitHub Release exists).
-        if let Some(info) = self.self_update_info.clone() {
-            ui.add_space(12.0);
-            let frame = theme::glass_frame();
-            frame.show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("发现 AgyLite 新版本 {}", info.tag_name))
-                            .size(14.0)
-                            .strong()
-                            .color(theme::WARN),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let toggle_txt = if self.show_release_notes {
-                            "收起说明"
-                        } else {
-                            "查看更新内容"
-                        };
-                        if ui.small_button(toggle_txt).clicked() {
-                            self.show_release_notes = !self.show_release_notes;
-                        }
-                    });
-                });
+        self.render_self_update_panel(ui, ctx, "status-update-notes", true);
+    }
 
-                if self.show_release_notes && !info.body.trim().is_empty() {
-                    ui.add_space(6.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(110.0)
-                        .id_salt("self-update-notes")
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(info.body.trim())
-                                    .size(12.5)
-                                    .color(theme::TEXT_DIM),
-                            );
-                        });
-                }
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if info.exe_url.is_some() {
-                        let txt = if self.self_updating {
-                            "正在下载并校验更新…"
-                        } else {
-                            "立即在线更新"
-                        };
-                        let up_btn = egui::Button::new(
-                            egui::RichText::new(txt).color(Color32::WHITE).strong(),
-                        )
-                        .fill(theme::COPPER)
-                        .corner_radius(10.0);
-                        if ui.add_enabled(!self.self_updating, up_btn).clicked() {
-                            self.start_self_update_apply(ctx);
-                        }
-                    }
-                    if ui.button("打开 Release 页面下载").clicked() {
-                        self_update::open_url(&info.html_url);
+    fn render_self_update_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        id_salt: &str,
+        with_frame: bool,
+    ) {
+        let Some(info) = self.self_update_info.clone() else {
+            return;
+        };
+        let render_inner = |ui: &mut egui::Ui, this: &mut Self| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("发现 AgyLite 新版本 {}", info.tag_name))
+                        .size(14.0)
+                        .strong()
+                        .color(theme::WARN),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let toggle_txt = if this.show_release_notes {
+                        "收起说明"
+                    } else {
+                        "查看更新内容"
+                    };
+                    if ui.small_button(toggle_txt).clicked() {
+                        this.show_release_notes = !this.show_release_notes;
                     }
                 });
             });
+
+            if this.show_release_notes && !info.body.trim().is_empty() {
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(110.0)
+                    .id_salt(id_salt)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(info.body.trim())
+                                .size(12.5)
+                                .color(theme::TEXT_DIM),
+                        );
+                    });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if info.exe_url.is_some() {
+                    let txt = if this.self_updating {
+                        "正在下载并校验更新…"
+                    } else {
+                        "立即在线更新并重启"
+                    };
+                    let up_btn =
+                        egui::Button::new(egui::RichText::new(txt).color(Color32::WHITE).strong())
+                            .fill(theme::COPPER)
+                            .corner_radius(10.0);
+                    if ui.add_enabled(!this.self_updating, up_btn).clicked() {
+                        this.start_self_update_apply(ctx);
+                    }
+                }
+                if ui.button("打开 Release 页面下载").clicked() {
+                    self_update::open_url(&info.html_url);
+                }
+            });
+        };
+
+        if with_frame {
+            ui.add_space(12.0);
+            theme::glass_frame().show(ui, |ui| render_inner(ui, self));
+        } else {
+            ui.add_space(6.0);
+            render_inner(ui, self);
         }
     }
 
@@ -1036,11 +1052,22 @@ impl AgyApp {
                     self_update::open_url(url);
                 }
             });
-            if let Some(status) = &self.self_update_status {
+            if self.self_update_info.is_some() {
+                let ctx = ui.ctx().clone();
+                self.render_self_update_panel(ui, &ctx, "about-update-notes", false);
+            } else if let Some(status) = &self.self_update_status {
                 ui.label(
                     egui::RichText::new(status.clone())
                         .size(12.5)
                         .color(theme::TEXT_DIM),
+                );
+            }
+            if let Some(err) = &self.error {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(err.clone())
+                        .size(12.5)
+                        .color(Color32::from_rgb(240, 140, 130)),
                 );
             }
             ui.label("联系作者：mouse8867@gmail.com");
