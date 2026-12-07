@@ -22,7 +22,17 @@ pub fn kill_residual() -> usize {
     killed
 }
 
-pub fn launch(cfg: &Config) -> Result<String, String> {
+pub fn launch(cfg: &mut Config) -> Result<String, String> {
+    launch_inner(cfg, cfg.kill_residual)
+}
+
+/// Always clean any unproxied Antigravity processes before launching with proxy.
+/// Used after an OTA upgrade or from the tray "重启 Antigravity（带代理）" action.
+pub fn launch_force_clean(cfg: &mut Config) -> Result<String, String> {
+    launch_inner(cfg, true)
+}
+
+fn launch_inner(cfg: &mut Config, kill_first: bool) -> Result<String, String> {
     let exe = cfg
         .agy_path
         .clone()
@@ -31,7 +41,7 @@ pub fn launch(cfg: &Config) -> Result<String, String> {
         .proxy_port
         .ok_or_else(|| "尚未检测到可用代理端口".to_string())?;
 
-    if cfg.kill_residual {
+    if kill_first {
         let n = kill_residual();
         if n > 0 {
             std::thread::sleep(std::time::Duration::from_millis(600));
@@ -40,7 +50,7 @@ pub fn launch(cfg: &Config) -> Result<String, String> {
     }
 
     let proxy = format!("http://{}:{}", cfg.proxy_host, port);
-    Command::new(&exe)
+    let child = Command::new(&exe)
         .env("HTTP_PROXY", &proxy)
         .env("HTTPS_PROXY", &proxy)
         .env("http_proxy", &proxy)
@@ -49,6 +59,12 @@ pub fn launch(cfg: &Config) -> Result<String, String> {
         .env("no_proxy", "localhost,127.0.0.1,::1")
         .spawn()
         .map_err(|e| format!("启动失败：{e}"))?;
+
+    let pid = child.id();
+    cfg.last_launched_pid = Some(pid);
+    cfg.last_launched_start_time = detect::process_start_time(pid);
+    cfg.save();
+
     Ok(format!("已通过代理 {proxy} 启动 Antigravity"))
 }
 

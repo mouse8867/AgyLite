@@ -11,6 +11,10 @@ pub enum AfterLaunch {
     Keep,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Config {
     pub agy_path: Option<String>,
@@ -19,6 +23,23 @@ pub struct Config {
     pub kill_residual: bool,
     pub autostart: bool,
     pub after_launch: AfterLaunch,
+    /// When idling in the system tray, watch Antigravity's install directory
+    /// via a zero-CPU kernel handle and automatically relaunch with proxy if
+    /// an in-app OTA upgrade replaces the version file.
+    #[serde(default = "default_true")]
+    pub auto_relaunch_on_upgrade: bool,
+    /// Base64 SHA-512 of the last pending update installer installed by AgyLite,
+    /// used to prevent false-positive upgrade prompts when electron-updater
+    /// leaves the installer cached in `pending/`.
+    #[serde(default)]
+    pub last_installed_update_sha512: Option<String>,
+    /// PID and start_time (UNIX seconds from `sysinfo`) of the last Antigravity
+    /// main process launched by AgyLite, used to distinguish a healthy proxied
+    /// session from residual or unproxied external processes.
+    #[serde(default)]
+    pub last_launched_pid: Option<u32>,
+    #[serde(default)]
+    pub last_launched_start_time: Option<u64>,
 }
 
 impl Default for Config {
@@ -30,6 +51,10 @@ impl Default for Config {
             kill_residual: true,
             autostart: false,
             after_launch: AfterLaunch::Minimise,
+            auto_relaunch_on_upgrade: true,
+            last_installed_update_sha512: None,
+            last_launched_pid: None,
+            last_launched_start_time: None,
         }
     }
 }

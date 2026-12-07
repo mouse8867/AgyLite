@@ -44,6 +44,18 @@ fn proc_name(sys: &System, pid: sysinfo::Pid) -> Option<String> {
         .map(|p| p.name().to_string_lossy().into_owned())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AntigravityRunState {
+    /// No `antigravity` process is running.
+    NotRunning,
+    /// The process tree launched by AgyLite (matching recorded PID + start_time)
+    /// is still alive and running normally with proxy injected.
+    RunningProxied { count: usize },
+    /// Processes exist, but none match a proxied launch from AgyLite (either
+    /// unproxied external launch, post-upgrade restart, or zombie residuals).
+    UnproxiedOrResidual { count: usize },
+}
+
 /// All running processes whose name contains `needle` (case-insensitive),
 /// as (pid, name, exe path).
 pub fn find_processes(needle: &str) -> Vec<(u32, String, Option<PathBuf>)> {
@@ -66,6 +78,46 @@ pub fn find_processes(needle: &str) -> Vec<(u32, String, Option<PathBuf>)> {
             )
         })
         .collect()
+}
+
+/// Inspect running Antigravity processes and distinguish a healthy proxied
+/// session launched by AgyLite from residual or unproxied processes.
+pub fn antigravity_run_state(
+    recorded_pid: Option<u32>,
+    recorded_start_time: Option<u64>,
+) -> AntigravityRunState {
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let mut count = 0usize;
+    let mut matched_proxied = false;
+
+    for proc in sys.processes().values() {
+        let name = proc.name().to_string_lossy().to_lowercase();
+        if name.contains("antigravity") {
+            count += 1;
+            if let (Some(pid), Some(st)) = (recorded_pid, recorded_start_time) {
+                if proc.pid().as_u32() == pid && proc.start_time() == st {
+                    matched_proxied = true;
+                }
+            }
+        }
+    }
+
+    if count == 0 {
+        AntigravityRunState::NotRunning
+    } else if matched_proxied {
+        AntigravityRunState::RunningProxied { count }
+    } else {
+        AntigravityRunState::UnproxiedOrResidual { count }
+    }
+}
+
+/// Query a process's `start_time` (UNIX seconds) by PID.
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let mut sys = System::new();
+    let spid = sysinfo::Pid::from_u32(pid);
+    sys.refresh_processes(ProcessesToUpdate::Some(&[spid]), true);
+    sys.process(spid).map(|p| p.start_time())
 }
 
 /// Antigravity path detection, in priority order (product spec section 4):

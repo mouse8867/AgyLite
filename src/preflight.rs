@@ -1,7 +1,8 @@
 //! Preflight checklist (product spec section 5).
 
 use crate::config::Config;
-use crate::detect::{self, PortInfo, PortKind};
+use crate::detect::{self, AntigravityRunState, PortInfo, PortKind};
+use crate::updater::{self, PendingUpdate};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -21,6 +22,8 @@ pub struct CheckItem {
 pub struct PreflightResult {
     pub items: Vec<CheckItem>,
     pub ports: Vec<PortInfo>,
+    pub run_state: AntigravityRunState,
+    pub pending_update: Option<PendingUpdate>,
 }
 
 pub fn run(cfg: &Config) -> PreflightResult {
@@ -116,32 +119,53 @@ pub fn run(cfg: &Config) -> PreflightResult {
         });
     }
 
-    // Residual processes.
-    let residual = detect::find_processes("antigravity");
-    if residual.is_empty() {
-        items.push(CheckItem {
-            status: Status::Pass,
-            title: "残留进程".into(),
-            detail: "无 Antigravity 残留进程".into(),
-            hint: None,
-        });
-    } else if cfg.kill_residual {
-        items.push(CheckItem {
-            status: Status::Warn,
-            title: "残留进程".into(),
-            detail: format!("发现 {} 个残留进程，启动时将自动清理", residual.len()),
-            hint: None,
-        });
-    } else {
-        items.push(CheckItem {
-            status: Status::Warn,
-            title: "残留进程".into(),
-            detail: format!("发现 {} 个残留进程且未开启自动清理", residual.len()),
-            hint: Some("残留进程会让新启动只是唤起旧窗口，代理注入不生效".into()),
-        });
+    // Process state: distinguish healthy proxied session vs residual/unproxied.
+    let run_state =
+        detect::antigravity_run_state(cfg.last_launched_pid, cfg.last_launched_start_time);
+    match run_state {
+        AntigravityRunState::NotRunning => {
+            items.push(CheckItem {
+                status: Status::Pass,
+                title: "运行状态".into(),
+                detail: "Antigravity 未运行（可随时带代理启动）".into(),
+                hint: None,
+            });
+        }
+        AntigravityRunState::RunningProxied { count } => {
+            items.push(CheckItem {
+                status: Status::Pass,
+                title: "运行状态".into(),
+                detail: format!("Antigravity 正在通过代理正常运行（{count} 个进程）"),
+                hint: None,
+            });
+        }
+        AntigravityRunState::UnproxiedOrResidual { count } => {
+            if cfg.kill_residual {
+                items.push(CheckItem {
+                    status: Status::Warn,
+                    title: "残留进程".into(),
+                    detail: format!("发现 {count} 个未带代理/残留进程，启动时将自动清理"),
+                    hint: None,
+                });
+            } else {
+                items.push(CheckItem {
+                    status: Status::Warn,
+                    title: "残留进程".into(),
+                    detail: format!("发现 {count} 个未带代理/残留进程且未开启自动清理"),
+                    hint: Some("残留或未带代理的进程会让新启动只是唤起旧窗口，代理注入不生效".into()),
+                });
+            }
+        }
     }
 
-    PreflightResult { items, ports }
+    let pending_update = updater::detect_pending_update(cfg);
+
+    PreflightResult {
+        items,
+        ports,
+        run_state,
+        pending_update,
+    }
 }
 
 impl PreflightResult {

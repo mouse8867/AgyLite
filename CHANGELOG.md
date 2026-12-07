@@ -4,6 +4,26 @@
 更早版本（alpha.1–alpha.3）的修复记录保存在各自源文件顶部的 BUG 注释里
 （`src/tray.rs`、`src/main.rs`）。
 
+## v2.0.1 — 2026-12-07
+
+彻底解决 **Antigravity 客户端 OTA 升级重启后丢失代理环境变量、无法连接模型** 的体验割裂问题，并补齐进程状态精准甄别与 AgyLite 自身版本更新能力：
+
+### 改动
+
+- **精准区分「正常运行中」与「残留/未带代理进程」（`src/config.rs` / `src/detect.rs` / `src/preflight.rs` / `src/main.rs`）**：
+  - 启动 Antigravity 时记录主进程 PID 与启动时间，托盘唤醒重新自检时准确识别：
+    - `RunningProxied`：显示 `✅ Antigravity 正在通过代理正常运行`，主按钮切换为柔和的「重启 Antigravity（清理并重新注入代理）」，不再误报「发现残留进程」。
+    - `UnproxiedOrResidual`：仅在存在僵尸残留或非 AgyLite 拉起的无代理进程时才提示黄灯「发现未带代理/残留进程」并高亮提示清理启动。
+- **AgyLite 自身版本检测与在线更新（`src/self_update.rs`）**：
+  - 打开窗口自检完成后，自动通过已检测到的本地代理请求 GitHub Releases API（不占用托盘待机 CPU），发现新版时在状态页展示更新说明（Release Notes），支持 **「立即在线更新」**（下载新版 `AgyLite.exe` 并校验 `AgyLite.exe.sha256` 后自动替换重启）以及 **「打开 Release 页面下载」**；「设置 → 关于」页同步提供手动检查按钮。
+- **新增 `src/updater.rs` & 动态升级按钮**：
+  - 启动自检时自动检测 Antigravity 后台下载到 `%LOCALAPPDATA%\antigravity-updater\pending\` 的待安装更新包（结合 `installer.exe` SHA-512 比对 + `config.json` 已安装记录双重防误报）。
+  - 仅在检测到未安装的新版更新包时，于主按钮下方动态显示 **「升级到最新版并启动（免 TUN）」** 按钮（无更新时完全不显示）；点击后自动执行 SHA-512 完整性校验 → 清理旧进程 → NSIS `/S` 静默升级 → 注入代理环境变量拉起新版 Antigravity。
+- **托盘 0% CPU 内核级升级监听（`src/tray.rs`）**：
+  - 托盘待机改用 `MsgWaitForMultipleObjects` 同时等待 Win32 托盘消息和 Antigravity 安装目录的内核变更通知句柄（`FindFirstChangeNotificationW`），待机依然保持 **0.00% CPU**。
+  - 若用户在 Antigravity 客户端内直接点击「重启升级」，AgyLite 在安装目录 `version` 更新后自动等待新窗口拉起并无缝切换回带代理状态（可在「设置」中开关，默认开启）。
+- **托盘右键菜单新增「重启 Antigravity（带代理）」**：无需打开主窗口即可一键清理无代理进程并用代理重启。
+
 ## v2.0.0-alpha.5 — 2026-12-01
 
 彻底修复托盘常驻一段时间后**主线程吃满 1 个 CPU 逻辑核心**（8 核 16 线程 5800X 上持续占 6.x%）的故障。

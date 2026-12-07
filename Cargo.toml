@@ -1,6 +1,6 @@
 [package]
 name = "agylite"
-version = "2.0.0-alpha.5"
+version = "2.0.1"
 edition = "2021"
 description = "AgyLite - launch Google Antigravity with a process-level proxy. No TUN, no system proxy changes."
 license = "MIT"
@@ -13,6 +13,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sysinfo = "0.35"
 rfd = "0.15"
+sha2 = "0.10"
+base64 = "0.22"
 # Direct decode for the support QR codes (bypasses the egui image
 # loader, which rendered them as broken-image placeholders on Windows)
 # and for the self-drawn app icon (assets/icon.png).
@@ -22,11 +24,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 winreg = "0.55"
 # Real system-tray icon (tray-icon 0.20, the maintained Tauri tray crate).
 tray-icon = "0.20"
-# Direct Win32 window control for the tray path: a hidden window is never
-# painted again, so eframe cannot re-show it — the tray thread does that
-# itself (ShowWindow / SetForegroundWindow / PostMessage(WM_CLOSE)).
+# Direct Win32 window control & zero-CPU kernel file watching for the tray path.
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }

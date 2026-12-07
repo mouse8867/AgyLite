@@ -4,13 +4,16 @@ mod config;
 mod detect;
 mod launch;
 mod preflight;
+mod self_update;
 mod theme;
 #[cfg(windows)]
 mod tray;
+mod updater;
 #[cfg(windows)]
 mod win;
 
 use config::{AfterLaunch, Config};
+use detect::AntigravityRunState;
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Rect, Sense, Vec2};
 use preflight::{PreflightResult, Status};
@@ -29,6 +32,20 @@ struct AgyApp {
     result: Option<PreflightResult>,
     checking: bool,
     rx: Option<mpsc::Receiver<PreflightResult>>,
+    /// Uninstalled OTA update downloaded by Antigravity into `pending/`.
+    /// When `None`, the upgrade button is hidden completely.
+    pending_update: Option<updater::PendingUpdate>,
+    upgrading: bool,
+    upgrade_rx: Option<mpsc::Receiver<(Config, String, Result<String, String>)>>,
+    /// AgyLite self-update state (GitHub Releases).
+    self_update_checking: bool,
+    self_update_checked_once: bool,
+    self_update_rx: Option<mpsc::Receiver<Result<Option<self_update::ReleaseInfo>, String>>>,
+    self_update_info: Option<self_update::ReleaseInfo>,
+    self_update_status: Option<String>,
+    self_updating: bool,
+    self_update_apply_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    show_release_notes: bool,
     banner: Option<String>,
     error: Option<String>,
     expanded: Option<usize>,
@@ -132,6 +149,17 @@ impl AgyApp {
             result: None,
             checking: false,
             rx: None,
+            pending_update: None,
+            upgrading: false,
+            upgrade_rx: None,
+            self_update_checking: false,
+            self_update_checked_once: false,
+            self_update_rx: None,
+            self_update_info: None,
+            self_update_status: None,
+            self_updating: false,
+            self_update_apply_rx: None,
+            show_release_notes: false,
             banner: None,
             error: None,
             expanded: None,
@@ -164,7 +192,7 @@ impl AgyApp {
         });
     }
 
-    fn poll_check(&mut self) {
+    fn poll_check(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.rx {
             if let Ok(res) = rx.try_recv() {
                 // Adopt the best detected port if the user has not set one.
@@ -175,10 +203,184 @@ impl AgyApp {
                         self.cfg.save();
                     }
                 }
+                self.pending_update = res.pending_update.clone();
                 self.result = Some(res);
                 self.checking = false;
                 self.rx = None;
+
+                // Automatically check AgyLite's own latest release once per
+                // window open after the proxy port is known.
+                if !self.self_update_checked_once {
+                    self.self_update_checked_once = true;
+                    self.start_self_update_check(ctx);
+                }
             }
+        }
+    }
+
+    fn proxy_url(&self) -> Option<String> {
+        self.cfg
+            .proxy_port
+            .map(|p| format!("http://{}:{}", self.cfg.proxy_host, p))
+    }
+
+    fn start_self_update_check(&mut self, ctx: &egui::Context) {
+        if self.self_update_checking || self.self_updating {
+            return;
+        }
+        self.self_update_checking = true;
+        self.self_update_status = None;
+        let (tx, rx) = mpsc::channel();
+        self.self_update_rx = Some(rx);
+        let proxy = self.proxy_url();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = self_update::check_latest_release(proxy.as_deref());
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
+    fn poll_self_update_check(&mut self) {
+        if let Some(rx) = &self.self_update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.self_update_checking = false;
+                self.self_update_rx = None;
+                match res {
+                    Ok(Some(info)) => {
+                        self.self_update_status =
+                            Some(format!("发现新版本 {}", info.tag_name));
+                        self.self_update_info = Some(info);
+                    }
+                    Ok(None) => {
+                        self.self_update_info = None;
+                        self.self_update_status = Some(format!(
+                            "当前已是最新版本（v{}）",
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                    }
+                    Err(e) => {
+                        self.self_update_status = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_self_update_apply(&mut self, ctx: &egui::Context) {
+        if self.self_updating {
+            return;
+        }
+        let Some(info) = self.self_update_info.clone() else {
+            return;
+        };
+        self.self_updating = true;
+        self.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.self_update_apply_rx = Some(rx);
+        let proxy = self.proxy_url();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = self_update::download_and_apply_update(&info, proxy.as_deref());
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
+    fn poll_self_update_apply(
+        &mut self,
+        #[cfg_attr(windows, allow(unused_variables))] ctx: &egui::Context,
+    ) {
+        if let Some(rx) = &self.self_update_apply_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.self_updating = false;
+                self.self_update_apply_rx = None;
+                match res {
+                    Ok(()) => {
+                        // Detached PowerShell script is waiting for us to exit
+                        // so it can swap AgyLite.exe and relaunch.
+                        #[cfg(windows)]
+                        {
+                            crate::tray::set_hide_on_close(false);
+                            if let Some(hwnd) = win::titled_main_window() {
+                                win::post_quit(hwnd);
+                            } else {
+                                std::process::exit(0);
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
+    }
+
+    fn start_upgrade(&mut self, ctx: &egui::Context) {
+        if self.upgrading {
+            return;
+        }
+        let Some(pending) = self.pending_update.clone() else {
+            return;
+        };
+        self.error = None;
+        self.banner = None;
+        if let Some(res) = &self.result {
+            if res.has_fail() {
+                self.error =
+                    Some("环境检测有未通过项，请先到「检测」页按提示处理".to_string());
+                self.tab = Tab::Checks;
+                return;
+            }
+        }
+        self.upgrading = true;
+        let (tx, rx) = mpsc::channel();
+        self.upgrade_rx = Some(rx);
+        let mut cfg = self.cfg.clone();
+        let sha = pending.sha512.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = updater::install_and_relaunch(&mut cfg, &pending);
+            let _ = tx.send((cfg, sha, res));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn poll_upgrade(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.upgrade_rx {
+            if let Ok((updated_cfg, sha, res)) = rx.try_recv() {
+                self.upgrading = false;
+                self.upgrade_rx = None;
+                match res {
+                    Ok(msg) => {
+                        self.cfg = updated_cfg;
+                        self.cfg.last_installed_update_sha512 = Some(sha);
+                        self.cfg.save();
+                        self.pending_update = None;
+                        self.banner = Some(msg);
+                        self.apply_after_launch(ctx);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
+    }
+
+    fn apply_after_launch(&mut self, ctx: &egui::Context) {
+        match self.cfg.after_launch {
+            AfterLaunch::Minimise => {
+                // "收进托盘": close into zero-CPU tray; only if there is no
+                // tray icon do we fall back to taskbar minimise.
+                #[cfg(windows)]
+                if !self.hide_to_tray(ctx) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                #[cfg(not(windows))]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            AfterLaunch::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            AfterLaunch::Keep => {}
         }
     }
 
@@ -210,25 +412,22 @@ impl AgyApp {
                 return;
             }
         }
-        match launch::launch(&self.cfg) {
+        let is_running_proxied = self
+            .result
+            .as_ref()
+            .map(|r| matches!(r.run_state, AntigravityRunState::RunningProxied { .. }))
+            .unwrap_or(false);
+        let launch_res = if is_running_proxied {
+            launch::launch_force_clean(&mut self.cfg)
+        } else {
+            launch::launch(&mut self.cfg)
+        };
+        match launch_res {
             Ok(msg) => {
                 self.banner = Some(format!(
                     "{msg}。AgyLite 现在可以关闭；下次使用 Antigravity 请仍从 AgyLite 启动。"
                 ));
-                match self.cfg.after_launch {
-                    AfterLaunch::Minimise => {
-                        // "收进托盘": hide into the tray; only if there is no
-                        // tray icon do we fall back to taskbar minimise.
-                        #[cfg(windows)]
-                        if !self.hide_to_tray(ctx) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        }
-                        #[cfg(not(windows))]
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    }
-                    AfterLaunch::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    AfterLaunch::Keep => {}
-                }
+                self.apply_after_launch(ctx);
             }
             Err(e) => self.error = Some(e),
         }
@@ -237,8 +436,11 @@ impl AgyApp {
 
 impl eframe::App for AgyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_check();
-        if self.checking {
+        self.poll_check(ctx);
+        self.poll_upgrade(ctx);
+        self.poll_self_update_check();
+        self.poll_self_update_apply(ctx);
+        if self.checking || self.upgrading || self.self_update_checking || self.self_updating {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
         #[cfg(windows)]
@@ -294,7 +496,10 @@ impl AgyApp {
                     .color(Color32::from_white_alpha(160)),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.checking {
+                if self.upgrading {
+                    ui.spinner();
+                    ui.label("升级中…");
+                } else if self.checking {
                     ui.spinner();
                     ui.label("检测中…");
                 }
@@ -401,21 +606,85 @@ impl AgyApp {
         });
         ui.add_space(14.0);
 
-        let can_launch = self.result.as_ref().map(|r| !r.has_fail()).unwrap_or(false);
+        let can_launch = !self.upgrading
+            && !self.self_updating
+            && self.result.as_ref().map(|r| !r.has_fail()).unwrap_or(false);
+        let run_state = self.result.as_ref().map(|r| r.run_state);
+        let (btn_label, btn_fill) = match run_state {
+            Some(AntigravityRunState::RunningProxied { .. }) => (
+                "重启 Antigravity（清理并重新注入代理）",
+                if can_launch {
+                    Color32::from_rgb(0x47, 0x5B, 0x70)
+                } else {
+                    Color32::from_rgb(90, 98, 108)
+                },
+            ),
+            Some(AntigravityRunState::UnproxiedOrResidual { .. }) => (
+                "清理并带代理启动 Antigravity",
+                if can_launch {
+                    theme::COPPER
+                } else {
+                    Color32::from_rgb(120, 100, 92)
+                },
+            ),
+            _ => (
+                "启动 Antigravity（免 TUN）",
+                if can_launch {
+                    theme::COPPER
+                } else {
+                    Color32::from_rgb(120, 100, 92)
+                },
+            ),
+        };
         let btn = egui::Button::new(
-            egui::RichText::new("启动 Antigravity（免 TUN）")
+            egui::RichText::new(btn_label)
                 .size(16.0)
                 .strong()
                 .color(Color32::WHITE),
         )
-        .fill(if can_launch {
-            theme::COPPER
-        } else {
-            Color32::from_rgb(120, 100, 92)
-        })
+        .fill(btn_fill)
         .corner_radius(14.0);
         if ui.add_sized([ui.available_width(), 46.0], btn).clicked() && can_launch {
             self.do_launch(ctx);
+        }
+
+        if matches!(run_state, Some(AntigravityRunState::RunningProxied { .. })) {
+            ui.add_space(6.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new("Antigravity 正在通过代理正常运行，无需重复启动")
+                        .size(12.5)
+                        .color(theme::OK),
+                );
+            });
+        }
+
+        // Only shown when Antigravity has downloaded an un-installed OTA package.
+        if self.pending_update.is_some() || self.upgrading {
+            ui.add_space(10.0);
+            let label = if self.upgrading {
+                "正在静默升级并带代理重启…".to_string()
+            } else if let Some(p) = &self.pending_update {
+                let mb = p.size_bytes as f64 / (1024.0 * 1024.0);
+                format!("升级到最新版并启动（免 TUN · {:.0} MB）", mb)
+            } else {
+                "升级到最新版并启动（免 TUN）".to_string()
+            };
+            let up_btn = egui::Button::new(
+                egui::RichText::new(label)
+                    .size(15.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(if can_launch {
+                Color32::from_rgb(0x3D, 0x7A, 0x5A)
+            } else {
+                Color32::from_rgb(78, 102, 90)
+            })
+            .corner_radius(14.0);
+            if ui.add_sized([ui.available_width(), 42.0], up_btn).clicked() && can_launch {
+                self.start_upgrade(ctx);
+            }
         }
         ui.add_space(8.0);
         ui.vertical_centered(|ui| {
@@ -436,6 +705,68 @@ impl AgyApp {
         if let Some(err) = &self.error {
             ui.add_space(10.0);
             ui.label(egui::RichText::new(err.clone()).color(Color32::from_rgb(240, 140, 130)));
+        }
+
+        // AgyLite self-update banner (only shown when a newer GitHub Release exists).
+        if let Some(info) = self.self_update_info.clone() {
+            ui.add_space(12.0);
+            let frame = theme::glass_frame();
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("发现 AgyLite 新版本 {}", info.tag_name))
+                            .size(14.0)
+                            .strong()
+                            .color(theme::WARN),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_txt = if self.show_release_notes {
+                            "收起说明"
+                        } else {
+                            "查看更新内容"
+                        };
+                        if ui.small_button(toggle_txt).clicked() {
+                            self.show_release_notes = !self.show_release_notes;
+                        }
+                    });
+                });
+
+                if self.show_release_notes && !info.body.trim().is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(110.0)
+                        .id_salt("self-update-notes")
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(info.body.trim())
+                                    .size(12.5)
+                                    .color(theme::TEXT_DIM),
+                            );
+                        });
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if info.exe_url.is_some() {
+                        let txt = if self.self_updating {
+                            "正在下载并校验更新…"
+                        } else {
+                            "立即在线更新"
+                        };
+                        let up_btn = egui::Button::new(
+                            egui::RichText::new(txt).color(Color32::WHITE).strong(),
+                        )
+                        .fill(theme::COPPER)
+                        .corner_radius(10.0);
+                        if ui.add_enabled(!self.self_updating, up_btn).clicked() {
+                            self.start_self_update_apply(ctx);
+                        }
+                    }
+                    if ui.button("打开 Release 页面下载").clicked() {
+                        self_update::open_url(&info.html_url);
+                    }
+                });
+            });
         }
     }
 
@@ -596,6 +927,15 @@ impl AgyApp {
             {
                 changed = true;
             }
+            if ui
+                .checkbox(
+                    &mut self.cfg.auto_relaunch_on_upgrade,
+                    "检测到 Antigravity 升级后自动带代理重启（托盘常驻生效，0% CPU）",
+                )
+                .changed()
+            {
+                changed = true;
+            }
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new("启动成功后：").color(theme::TEXT_MAIN),
@@ -671,6 +1011,38 @@ impl AgyApp {
             ui.add_space(4.0);
             ui.label("不开 TUN、不改系统代理，只给 Antigravity 一个进程级代理。");
             ui.label(format!("版本 v{}", env!("CARGO_PKG_VERSION")));
+            ui.horizontal(|ui| {
+                let check_btn_txt = if self.self_update_checking {
+                    "正在检查更新…"
+                } else {
+                    "检查 AgyLite 更新"
+                };
+                if ui
+                    .add_enabled(
+                        !self.self_update_checking && !self.self_updating,
+                        egui::Button::new(check_btn_txt),
+                    )
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.start_self_update_check(&ctx);
+                }
+                if ui.button("打开 Release 页面").clicked() {
+                    let url = self
+                        .self_update_info
+                        .as_ref()
+                        .map(|i| i.html_url.as_str())
+                        .unwrap_or(self_update::GITHUB_RELEASES_URL);
+                    self_update::open_url(url);
+                }
+            });
+            if let Some(status) = &self.self_update_status {
+                ui.label(
+                    egui::RichText::new(status.clone())
+                        .size(12.5)
+                        .color(theme::TEXT_DIM),
+                );
+            }
             ui.label("联系作者：mouse8867@gmail.com");
             ui.label("独立社区工具，与 Google 无隶属关系；不提供任何代理节点、账号或订阅。");
             ui.add_space(8.0);

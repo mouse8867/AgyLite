@@ -23,7 +23,7 @@
 //! user clicks the tray icon or chooses 显示窗口 / 退出 AgyLite.
 
 #[cfg(windows)]
-use crate::win;
+use crate::{config::Config, detect, launch, updater, win};
 
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -35,11 +35,22 @@ use tray_icon::{
 };
 
 #[cfg(windows)]
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::INFINITE;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+    DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    QS_ALLINPUT, WM_QUIT,
 };
 
 pub const MENU_SHOW_ID: &str = "show";
+pub const MENU_RESTART_AGY_ID: &str = "restart_agy";
 pub const MENU_QUIT_ID: &str = "quit";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -181,6 +192,13 @@ pub fn build_tray() -> Result<TrayIcon, String> {
         None,
     ))
     .map_err(|e| e.to_string())?;
+    menu.append(&MenuItem::with_id(
+        MenuId::new(MENU_RESTART_AGY_ID),
+        "重启 Antigravity（带代理）",
+        true,
+        None,
+    ))
+    .map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|e| e.to_string())?;
     menu.append(&MenuItem::with_id(
@@ -223,10 +241,28 @@ pub fn install_handlers() {
     MenuEvent::set_event_handler(Some(|event: MenuEvent| {
         if event.id.as_ref() == MENU_SHOW_ID {
             on_show_requested();
+        } else if event.id.as_ref() == MENU_RESTART_AGY_ID {
+            on_restart_agy_requested();
         } else if event.id.as_ref() == MENU_QUIT_ID {
             on_quit_requested();
         }
     }));
+}
+
+fn on_restart_agy_requested() {
+    std::thread::spawn(|| {
+        let mut cfg = Config::load();
+        if cfg.agy_path.is_none() {
+            cfg.agy_path = detect::find_antigravity().map(|p| p.display().to_string());
+        }
+        if cfg.proxy_port.is_none() {
+            let ports = detect::scan_ports();
+            if let Some(best) = detect::best_port(&ports) {
+                cfg.proxy_port = Some(best.port);
+            }
+        }
+        let _ = launch::launch_force_clean(&mut cfg);
+    });
 }
 
 fn on_show_requested() {
@@ -257,25 +293,123 @@ fn on_quit_requested() {
     }
 }
 
-/// Block in the native Win32 message loop with 0% CPU until the user asks to
-/// show the window again or quit the app from the system tray.
+/// Encode a path as a null-terminated UTF-16 slice for Win32 wide APIs.
+#[cfg(windows)]
+fn to_wide_null(path: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// RAII guard for a Win32 `FindFirstChangeNotificationW` directory handle.
+#[cfg(windows)]
+struct DirWatchGuard(HANDLE);
+
+#[cfg(windows)]
+impl DirWatchGuard {
+    fn open(dir: &std::path::Path) -> Option<Self> {
+        let wide = to_wide_null(dir);
+        let h = unsafe {
+            FindFirstChangeNotificationW(
+                wide.as_ptr(),
+                0, // FALSE: only watch the top-level install directory (where `version` lives)
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
+            )
+        };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(h))
+        }
+    }
+
+    fn reset(&self) {
+        unsafe {
+            FindNextChangeNotification(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DirWatchGuard {
+    fn drop(&mut self) {
+        unsafe {
+            FindCloseChangeNotification(self.0);
+        }
+    }
+}
+
+/// Block in the native Win32 message loop with 0.00% CPU until the user asks
+/// to show the window again or quit the app from the system tray.
+///
+/// When `cfg.auto_relaunch_on_upgrade` is enabled, simultaneously waits on a
+/// kernel `FindFirstChangeNotificationW` handle for Antigravity's install
+/// directory via `MsgWaitForMultipleObjects`. The thread stays completely
+/// asleep (0% CPU) until an in-app OTA upgrade replaces the `version` file,
+/// at which point it spawns a short-lived worker to relaunch Antigravity with
+/// the proxy injected.
 #[cfg(windows)]
 pub fn wait_for_tray_action() -> TrayAction {
     if let Some(action) = take_pending_action() {
         return action;
     }
+
+    let mut cfg = Config::load();
+    if cfg.agy_path.is_none() {
+        cfg.agy_path = detect::find_antigravity().map(|p| p.display().to_string());
+    }
+    let watch = if cfg.auto_relaunch_on_upgrade {
+        updater::install_dir(&cfg).and_then(|dir| DirWatchGuard::open(&dir))
+    } else {
+        None
+    };
+    let mut baseline_version = updater::installed_version(&cfg);
+
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
-        let ret = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
-        if ret <= 0 {
+        // 1. Drain all currently queued Win32 messages before sleeping.
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            if msg.message == WM_QUIT {
+                return TrayAction::Quit;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if let Some(action) = take_pending_action() {
+                return action;
+            }
+        }
+
+        // 2. Sleep in the kernel (0% CPU) until a Win32 message OR an
+        //    Antigravity install-directory change arrives.
+        let wait_res = unsafe {
+            if let Some(ref w) = watch {
+                let handles = [w.0];
+                MsgWaitForMultipleObjects(1, handles.as_ptr(), 0, INFINITE, QS_ALLINPUT)
+            } else {
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, INFINITE, QS_ALLINPUT)
+            }
+        };
+
+        if wait_res == WAIT_FAILED {
             return TrayAction::Quit;
         }
-        unsafe {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        if let Some(action) = take_pending_action() {
-            return action;
+
+        if let Some(ref w) = watch {
+            if wait_res == WAIT_OBJECT_0 {
+                w.reset();
+                let current_version = updater::installed_version(&cfg);
+                if current_version.is_some() && current_version != baseline_version {
+                    baseline_version = current_version;
+                    let relaunch_cfg = cfg.clone();
+                    std::thread::spawn(move || {
+                        updater::relaunch_after_external_upgrade(relaunch_cfg);
+                    });
+                }
+            }
         }
     }
 }
