@@ -95,8 +95,15 @@ pub fn antigravity_run_state(
         let name = proc.name().to_string_lossy().to_lowercase();
         if name.contains("antigravity") {
             count += 1;
-            if let (Some(pid), Some(st)) = (recorded_pid, recorded_start_time) {
-                if proc.pid().as_u32() == pid && proc.start_time() == st {
+            if !matched_proxied {
+                if let (Some(pid), Some(st)) = (recorded_pid, recorded_start_time) {
+                    if proc.pid().as_u32() == pid && proc.start_time() == st {
+                        matched_proxied = true;
+                        continue;
+                    }
+                }
+                #[cfg(windows)]
+                if crate::win::process_has_proxy_env(proc.pid().as_u32()) {
                     matched_proxied = true;
                 }
             }

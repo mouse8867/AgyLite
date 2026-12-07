@@ -4,6 +4,14 @@
 更早版本（alpha.1–alpha.3）的修复记录保存在各自源文件顶部的 BUG 注释里
 （`src/tray.rs`、`src/main.rs`）。
 
+## v2.0.2 — 2026-12-07
+
+修复**Antigravity 正在带代理正常运行时，新版 AgyLite 仍误报「发现未带代理/残留进程」**的问题：
+
+- **直接读取进程真实代理环境变量（`src/win.rs` / `src/detect.rs`）**：
+  - 通过 Win32 `NtQueryInformationProcess` + `ReadProcessMemory` 读取运行中 `Antigravity.exe` 进程 PEB 环境块里的 `HTTP_PROXY` / `HTTPS_PROXY`。
+  - 即使 Antigravity 是在升级 AgyLite 之前启动的、或 `config.json` 中尚未记录 `last_launched_pid`，只要进程树中确实带有代理环境变量，即准确识别为 **「Antigravity 正在通过代理正常运行」**。
+
 ## v2.0.1 — 2026-12-07
 
 彻底解决 **Antigravity 客户端 OTA 升级重启后丢失代理环境变量、无法连接模型** 的体验割裂问题，并补齐进程状态精准甄别与 AgyLite 自身版本更新能力：

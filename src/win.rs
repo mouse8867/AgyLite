@@ -262,3 +262,145 @@ pub fn request_close(hwnd: HWND) {
 pub fn is_alive(hwnd: HWND) -> bool {
     unsafe { IsWindow(hwnd) != 0 }
 }
+
+/// Inspect a running 64-bit process's PEB environment block to check whether
+/// `HTTP_PROXY` or `HTTPS_PROXY` is set (non-empty).
+///
+/// This lets AgyLite recognize a healthy proxied Antigravity session even when
+/// Antigravity was launched before the current AgyLite version or `config.json`
+/// has no recorded `last_launched_pid`.
+pub fn process_has_proxy_env(pid: u32) -> bool {
+    use core::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    };
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        reserved1: usize,
+        peb_base_address: usize,
+        reserved2: [usize; 2],
+        unique_process_id: usize,
+        reserved3: usize,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: HANDLE,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReadProcessMemory(
+            h_process: HANDLE,
+            lp_base_address: *const c_void,
+            lp_buffer: *mut c_void,
+            n_size: usize,
+            lp_number_of_bytes_read: *mut usize,
+        ) -> i32;
+    }
+
+    unsafe fn read_usize(handle: HANDLE, addr: usize) -> Option<usize> {
+        let mut val: usize = 0;
+        let mut read: usize = 0;
+        let ok = ReadProcessMemory(
+            handle,
+            addr as *const c_void,
+            (&mut val as *mut usize).cast::<c_void>(),
+            core::mem::size_of::<usize>(),
+            &mut read,
+        );
+        if ok != 0 && read == core::mem::size_of::<usize>() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+
+        let mut pbi: ProcessBasicInformation = core::mem::zeroed();
+        let mut ret_len: u32 = 0;
+        let status = NtQueryInformationProcess(
+            handle,
+            0, // ProcessBasicInformation
+            (&mut pbi as *mut ProcessBasicInformation).cast::<c_void>(),
+            core::mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut ret_len,
+        );
+        if status != 0 || pbi.peb_base_address == 0 {
+            CloseHandle(handle);
+            return false;
+        }
+
+        // x64 PEB + 0x20 -> RTL_USER_PROCESS_PARAMETERS*
+        let Some(proc_params) = read_usize(handle, pbi.peb_base_address + 0x20) else {
+            CloseHandle(handle);
+            return false;
+        };
+        if proc_params == 0 {
+            CloseHandle(handle);
+            return false;
+        }
+
+        // x64 RTL_USER_PROCESS_PARAMETERS + 0x80 -> Environment, + 0x03F0 -> EnvironmentSize
+        let Some(env_ptr) = read_usize(handle, proc_params + 0x80) else {
+            CloseHandle(handle);
+            return false;
+        };
+        if env_ptr == 0 {
+            CloseHandle(handle);
+            return false;
+        }
+        let raw_size = read_usize(handle, proc_params + 0x03F0).unwrap_or(65536);
+        let env_size = if raw_size == 0 || raw_size > 1024 * 1024 {
+            65536
+        } else {
+            raw_size
+        };
+
+        let mut buf = vec![0u8; env_size];
+        let mut read: usize = 0;
+        let ok = ReadProcessMemory(
+            handle,
+            env_ptr as *const c_void,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len(),
+            &mut read,
+        );
+        CloseHandle(handle);
+        if ok == 0 || read < 2 {
+            return false;
+        }
+
+        let utf16: Vec<u16> = buf[..read]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        for slice in utf16.split(|&ch| ch == 0) {
+            if slice.is_empty() {
+                continue;
+            }
+            let entry = String::from_utf16_lossy(slice);
+            if let Some((k, v)) = entry.split_once('=') {
+                if (k.eq_ignore_ascii_case("HTTP_PROXY") || k.eq_ignore_ascii_case("HTTPS_PROXY"))
+                    && !v.trim().is_empty()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
