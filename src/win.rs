@@ -24,10 +24,10 @@ use windows_sys::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallWindowProcW, DestroyWindow, EnumWindows, GetClassNameW,
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    PostMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWLP_WNDPROC, SC_MINIMIZE,
-    SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_SYSCOMMAND, WNDPROC,
+    BringWindowToTop, CallWindowProcW, EnumWindows, GetClassNameW, GetForegroundWindow,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWLP_WNDPROC, SC_MINIMIZE, SW_RESTORE,
+    SW_SHOW, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_SYSCOMMAND, WNDPROC,
 };
 
 /// Custom window messages handled by our WndProc hook on the main thread
@@ -77,17 +77,17 @@ unsafe extern "system" fn subclass_wndproc(
     match msg {
         WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_MINIMIZE as usize => {
             crate::tray::set_hide_on_close(true);
-            DestroyWindow(hwnd);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
         WM_AGY_HIDE_TO_TRAY => {
             crate::tray::set_hide_on_close(true);
-            DestroyWindow(hwnd);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
         WM_AGY_QUIT => {
             crate::tray::set_hide_on_close(false);
-            DestroyWindow(hwnd);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         }
         WM_NCDESTROY => {

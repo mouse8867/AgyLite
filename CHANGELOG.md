@@ -4,6 +4,13 @@
 更早版本（alpha.1–alpha.3）的修复记录保存在各自源文件顶部的 BUG 注释里
 （`src/tray.rs`、`src/main.rs`）。
 
+## v2.0.4 — 2026-12-12
+
+彻底修复**从托盘重新打开窗口或多次开关窗口后可能出现彻底白屏**的问题：
+
+- **干净关闭窗口（`src/win.rs`）**：将 `WndProc` 钩子中的 `DestroyWindow` 改为投递标准 `WM_CLOSE`，让 `eframe` / `egui_glow` 在 `HWND` 销毁前完成 OpenGL 上下文与渲染器清理。
+- **托盘恢复拉起全新进程（`src/main.rs`）**：点击托盘或「显示窗口」时不再在同一进程内二次重入 `eframe::run_native`（避免 `winit` 复用 `EventLoop` 与 NVIDIA OpenGL 驱动状态残留导致白屏），改为释放托盘图标后拉起全新 `AgyLite.exe` 实例，确保每次打开界面都是干净独立的 OpenGL 上下文。
+
 ## v2.0.3 — 2026-12-07
 
 优化 **「设置 → 关于 AgyLite」** 页的更新体验：

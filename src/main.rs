@@ -1137,22 +1137,24 @@ fn run_window() -> eframe::Result {
 
 #[cfg(windows)]
 fn main() -> eframe::Result {
-    loop {
-        tray::set_window_open(true);
-        tray::set_hide_on_close(false);
-        let res = run_window();
-        tray::set_window_open(false);
-        res?;
+    tray::set_window_open(true);
+    tray::set_hide_on_close(false);
+    let res = run_window();
+    tray::set_window_open(false);
+    res?;
 
-        if !tray::has_tray() || !tray::take_hide_on_close() || tray::pending_quit() {
-            break;
-        }
-
-        // Window is closed; block in native Win32 GetMessageW (0% CPU) until
-        // the user clicks the tray icon or picks 显示窗口 / 退出 AgyLite.
-        match tray::wait_for_tray_action() {
-            tray::TrayAction::Show => continue,
-            tray::TrayAction::Quit => break,
+    if tray::has_tray() && tray::take_hide_on_close() && !tray::pending_quit() {
+        // Window is closed cleanly; block in native Win32 MsgWaitForMultipleObjects
+        // (0% CPU) until the user clicks the tray icon or picks 显示窗口 / 退出 AgyLite.
+        if matches!(tray::wait_for_tray_action(), tray::TrayAction::Show) {
+            // Spawn a fresh process for the restored GUI instead of re-entering
+            // eframe::run_native in the same process (avoids OpenGL/winit
+            // white-screen bugs when recreating GL contexts on Windows).
+            tray::drop_tray();
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            return Ok(());
         }
     }
 
