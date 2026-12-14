@@ -4,6 +4,12 @@
 更早版本（alpha.1–alpha.3）的修复记录保存在各自源文件顶部的 BUG 注释里
 （`src/tray.rs`、`src/main.rs`）。
 
+## v2.0.5 — 2026-12-14
+
+彻底修复部分 Windows + NVIDIA 驱动环境下**打开 AgyLite 立即纯白屏（无任何画面输出）**的问题：
+
+- **切换渲染后端为原生 DirectX 12 / wgpu（`Cargo.toml`）**：将 `eframe` 后端从 `glow`（传统 WGL OpenGL，在部分 Windows / NVIDIA DWM 合成状态下会出现白屏）切换为 `wgpu`（Windows 下走原生 DirectX 12 / Vulkan），彻底绕开 OpenGL `nvoglv64.dll` 白屏故障。
+
 ## v2.0.4 — 2026-12-12
 
 彻底修复**从托盘重新打开窗口或多次开关窗口后可能出现彻底白屏**的问题：

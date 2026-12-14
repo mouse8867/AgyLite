@@ -1,13 +1,13 @@
 [package]
 name = "agylite"
-version = "2.0.4"
+version = "2.0.5"
 edition = "2021"
 description = "AgyLite - launch Google Antigravity with a process-level proxy. No TUN, no system proxy changes."
 license = "MIT"
 authors = ["mouse8867 <mouse8867@gmail.com>"]
 
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
 egui_extras = { version = "0.31", features = ["image"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
